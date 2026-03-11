@@ -3,6 +3,9 @@ import os
 import re
 import shutil
 import sqlite3
+import ipaddress
+import secrets
+import socket
 import subprocess
 import threading
 from datetime import datetime
@@ -10,16 +13,30 @@ from pathlib import Path
 from urllib.parse import urlparse, unquote
 
 import uvicorn
-from fastapi import FastAPI, Form, Request
+from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.templating import Jinja2Templates
 
 APP_PORT = int(os.getenv("APP_PORT", "8091"))
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 INCOMPLETE_DIR = Path(os.getenv("INCOMPLETE_DIR", "/downloads/incomplete"))
 COMPLETE_DIR = Path(os.getenv("COMPLETE_DIR", "/downloads/complete"))
+AUTH_USERNAME = os.getenv("AUTH_USERNAME", "").strip()
+AUTH_PASSWORD = os.getenv("AUTH_PASSWORD", "").strip()
+AUTH_ENABLED = bool(AUTH_USERNAME and AUTH_PASSWORD)
+ALLOW_PRIVATE_NETWORK_DOWNLOADS = os.getenv("ALLOW_PRIVATE_NETWORK_DOWNLOADS", "false").lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+ALLOWED_URL_SCHEMES = {"http", "https", "ftp", "ftps"}
 
 DB_PATH = DATA_DIR / "downloads.db"
+
+if bool(AUTH_USERNAME) != bool(AUTH_PASSWORD):
+    raise RuntimeError("AUTH_USERNAME and AUTH_PASSWORD must be set together")
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 INCOMPLETE_DIR.mkdir(parents=True, exist_ok=True)
@@ -27,6 +44,7 @@ COMPLETE_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI()
 templates = Jinja2Templates(directory="/app/templates")
+security = HTTPBasic(auto_error=False)
 
 download_threads: dict[int, threading.Thread] = {}
 stop_flags: dict[int, bool] = {}
@@ -41,6 +59,129 @@ PUBLIC_DOWNLOAD_FIELDS = (
     "complete_path",
     "error",
 )
+
+
+def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)):
+    if not AUTH_ENABLED:
+        return
+
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
+    username_ok = secrets.compare_digest(credentials.username, AUTH_USERNAME)
+    password_ok = secrets.compare_digest(credentials.password, AUTH_PASSWORD)
+    if not (username_ok and password_ok):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
+
+def normalize_origin(value: str) -> str:
+    parsed = urlparse(value)
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def require_same_origin(request: Request):
+    allowed_origin = normalize_origin(str(request.base_url))
+    for header_name in ("origin", "referer"):
+        candidate = request.headers.get(header_name, "")
+        if not candidate:
+            continue
+        if normalize_origin(candidate) == allowed_origin:
+            return
+        break
+
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cross-site request blocked")
+
+
+def host_uses_private_network(hostname: str) -> bool:
+    try:
+        addrinfo = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError("Could not resolve the download host") from exc
+
+    resolved_any = False
+    for _family, _type, _proto, _canonname, sockaddr in addrinfo:
+        ip_text = sockaddr[0].split("%", 1)[0]
+        ip = ipaddress.ip_address(ip_text)
+        resolved_any = True
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return True
+
+    if not resolved_any:
+        raise ValueError("Could not resolve the download host")
+    return False
+
+
+def validate_download_url(url: str) -> str:
+    candidate = (url or "").strip()
+    parsed = urlparse(candidate)
+
+    if parsed.scheme.lower() not in ALLOWED_URL_SCHEMES:
+        allowed = ", ".join(sorted(ALLOWED_URL_SCHEMES))
+        raise ValueError(f"Only these URL schemes are allowed: {allowed}")
+    if not parsed.hostname:
+        raise ValueError("Download URL must include a valid host")
+    if parsed.username or parsed.password:
+        raise ValueError("Credentials embedded in the download URL are not allowed")
+    if not ALLOW_PRIVATE_NETWORK_DOWNLOADS and host_uses_private_network(parsed.hostname):
+        raise ValueError("Private or local network download targets are blocked")
+
+    return candidate
+
+
+def create_download_record(
+    *,
+    url: str,
+    filename: str,
+    status_value: str,
+    error: str = "",
+    headers_json: str = "",
+    cookies: str = "",
+    referer: str = "",
+    user_agent: str = "",
+) -> int:
+    created = now_str()
+    conn = get_db()
+    cur = conn.execute(
+        """
+        INSERT INTO downloads (
+            url, filename, status, headers_json, cookies, referer, user_agent,
+            error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """,
+        (
+            url,
+            filename,
+            status_value,
+            headers_json,
+            cookies,
+            referer,
+            user_agent,
+            error,
+            created,
+            created,
+        ),
+    )
+    conn.commit()
+    download_id = cur.lastrowid
+    conn.close()
+    return download_id
 
 
 def get_db():
@@ -240,6 +381,26 @@ def finalize_cancelled_download(download_id: int, job_dir: Path | None = None):
     )
 
 
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none'"
+    )
+    return response
+
+
 def run_download(download_id: int):
     row = get_download(download_id)
     if row is None:
@@ -412,44 +573,48 @@ def run_download(download_id: int):
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(request: Request):
+def index(request: Request, _auth: None = Depends(require_auth)):
     rows = [public_download_dict(row) for row in list_downloads()]
     return templates.TemplateResponse("index.html", {"request": request, "downloads": rows})
 
 
 @app.post("/add")
 def add_download(
+    request: Request,
     url: str = Form(...),
     filename: str = Form(""),
     user_agent: str = Form(""),
     referer: str = Form(""),
     cookies: str = Form(""),
     extra_headers: str = Form(""),
+    _auth: None = Depends(require_auth),
+    _same_origin: None = Depends(require_same_origin),
 ):
-    created = now_str()
-    conn = get_db()
-    cur = conn.execute(
-        """
-        INSERT INTO downloads (
-            url, filename, status, headers_json, cookies, referer, user_agent,
-            created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """,
-        (
-            url.strip(),
-            filename.strip(),
-            "queued",
-            json.dumps([line.strip() for line in extra_headers.splitlines() if line.strip()]),
-            cookies.strip(),
-            referer.strip(),
-            user_agent.strip(),
-            created,
-            created,
-        ),
+    del request  # dependency-enforced only
+    raw_url = url.strip()
+    sanitized_filename = filename.strip()
+    headers_json = json.dumps([line.strip() for line in extra_headers.splitlines() if line.strip()])
+
+    try:
+        validated_url = validate_download_url(raw_url)
+    except ValueError as exc:
+        create_download_record(
+            url=raw_url,
+            filename=sanitized_filename,
+            status_value="failed",
+            error=str(exc),
+        )
+        return RedirectResponse(url="/", status_code=303)
+
+    download_id = create_download_record(
+        url=validated_url,
+        filename=sanitized_filename,
+        status_value="queued",
+        headers_json=headers_json,
+        cookies=cookies.strip(),
+        referer=referer.strip(),
+        user_agent=user_agent.strip(),
     )
-    conn.commit()
-    download_id = cur.lastrowid
-    conn.close()
 
     stop_flags[download_id] = False
     t = threading.Thread(target=run_download, args=(download_id,), daemon=True)
@@ -460,7 +625,13 @@ def add_download(
 
 
 @app.post("/cancel/{download_id}")
-def cancel_download(download_id: int):
+def cancel_download(
+    request: Request,
+    download_id: int,
+    _auth: None = Depends(require_auth),
+    _same_origin: None = Depends(require_same_origin),
+):
+    del request  # dependency-enforced only
     row = get_download(download_id)
     if row and row["status"] in {"queued", "downloading"}:
         stop_flags[download_id] = True
@@ -468,7 +639,13 @@ def cancel_download(download_id: int):
 
 
 @app.post("/delete/{download_id}")
-def delete_download(download_id: int):
+def delete_download(
+    request: Request,
+    download_id: int,
+    _auth: None = Depends(require_auth),
+    _same_origin: None = Depends(require_same_origin),
+):
+    del request  # dependency-enforced only
     conn = get_db()
     conn.execute("DELETE FROM downloads WHERE id=?", (download_id,))
     conn.commit()
@@ -477,7 +654,7 @@ def delete_download(download_id: int):
 
 
 @app.get("/api/downloads")
-def api_downloads():
+def api_downloads(_auth: None = Depends(require_auth)):
     rows = [public_download_dict(row) for row in list_downloads()]
     return JSONResponse(rows)
 

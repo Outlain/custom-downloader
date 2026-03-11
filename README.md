@@ -17,7 +17,7 @@ A lightweight web-based downloader powered by FastAPI and aria2.
 
 ## Warning
 
-This project does **not** include authentication by default.
+This project can run with built-in Basic Auth, but auth is still optional unless you set credentials.
 
 Use it only on:
 - a trusted LAN
@@ -25,6 +25,8 @@ Use it only on:
 - or behind a reverse proxy with auth
 
 Do **not** expose it directly to the public internet without adding authentication.
+
+By default, the app also blocks download targets on private/local networks. Set `ALLOW_PRIVATE_NETWORK_DOWNLOADS=true` only if you intentionally want LAN/internal downloads.
 
 ## Docker
 
@@ -52,6 +54,11 @@ docker compose up -d
 - `DATA_DIR` - internal data path
 - `INCOMPLETE_DIR` - internal incomplete path
 - `COMPLETE_DIR` - internal complete path
+- `AUTH_USERNAME` - enables built-in Basic Auth when set together with `AUTH_PASSWORD`
+- `AUTH_PASSWORD` - enables built-in Basic Auth when set together with `AUTH_USERNAME`
+- `ALLOW_PRIVATE_NETWORK_DOWNLOADS` - set to `true` to permit LAN/private-IP download targets
+
+`AUTH_USERNAME` and `AUTH_PASSWORD` must either both be set or both be left empty.
 
 ## GitHub Container Registry
 

@@ -11,6 +11,9 @@ services:
       DATA_DIR: /data
       INCOMPLETE_DIR: /downloads/incomplete
       COMPLETE_DIR: /downloads/complete
+      AUTH_USERNAME: ${AUTH_USERNAME:-}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
+      ALLOW_PRIVATE_NETWORK_DOWNLOADS: ${ALLOW_PRIVATE_NETWORK_DOWNLOADS:-false}
     volumes:
       - ./data:/data
       - ./downloads:/downloads
