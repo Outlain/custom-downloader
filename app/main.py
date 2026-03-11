@@ -653,6 +653,30 @@ def delete_download(
     return RedirectResponse(url="/", status_code=303)
 
 
+@app.post("/delete-selected")
+def delete_selected_downloads(
+    request: Request,
+    download_ids: str = Form(""),
+    _auth: None = Depends(require_auth),
+    _same_origin: None = Depends(require_same_origin),
+):
+    del request  # dependency-enforced only
+    selected_ids: list[int] = []
+    for raw_id in download_ids.split(","):
+        raw_id = raw_id.strip()
+        if raw_id.isdigit():
+            selected_ids.append(int(raw_id))
+
+    if selected_ids:
+        placeholders = ", ".join("?" for _ in selected_ids)
+        conn = get_db()
+        conn.execute(f"DELETE FROM downloads WHERE id IN ({placeholders})", selected_ids)
+        conn.commit()
+        conn.close()
+
+    return RedirectResponse(url="/", status_code=303)
+
+
 @app.get("/api/downloads")
 def api_downloads(_auth: None = Depends(require_auth)):
     rows = [public_download_dict(row) for row in list_downloads()]

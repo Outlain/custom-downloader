@@ -41,6 +41,12 @@
     button.danger {
       background: #b91c1c;
     }
+    input[type="checkbox"] {
+      width: auto;
+      margin: 0;
+      padding: 0;
+      accent-color: #22c55e;
+    }
     .row {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -53,6 +59,15 @@
     .job {
       border-top: 1px solid #374151;
       padding: 14px 0;
+    }
+    .job-row {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 12px;
+      align-items: start;
+    }
+    .job-select-wrap {
+      padding-top: 3px;
     }
     .progress {
       height: 12px;
@@ -78,9 +93,52 @@
       width: auto;
       padding: 10px 14px;
     }
+    .bulk-actions {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      margin: 12px 0 6px;
+      padding: 12px;
+      border: 1px solid #374151;
+      border-radius: 12px;
+      background: #111827;
+    }
+    .bulk-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .bulk-left label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .bulk-form {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0;
+    }
+    .bulk-form button {
+      width: auto;
+      margin-top: 0;
+      padding: 10px 14px;
+    }
+    .bulk-count {
+      white-space: nowrap;
+    }
     @media (max-width: 700px) {
       .row {
         grid-template-columns: 1fr;
+      }
+      .bulk-actions {
+        align-items: stretch;
+      }
+      .bulk-left {
+        justify-content: space-between;
       }
     }
   </style>
@@ -125,19 +183,39 @@
   <div class="card">
     <h2>Downloads</h2>
     <div class="small">Downloads update automatically without refreshing the form.</div>
+    <div class="bulk-actions">
+      <div class="bulk-left">
+        <label>
+          <input id="select-all-downloads" type="checkbox">
+          <span>Select all</span>
+        </label>
+        <div id="selection-count" class="small bulk-count">0 selected</div>
+      </div>
+      <form id="bulk-history-form" class="bulk-form" method="post" action="/delete-selected">
+        <input id="selected-download-ids" type="hidden" name="download_ids" value="">
+        <button id="remove-selected-button" type="submit" disabled>Remove from history</button>
+      </form>
+    </div>
     <div id="downloads-list">
       {% for d in downloads %}
         <div class="job">
-          <div><strong>ID {{ d["id"] }}</strong> — {{ d["filename"] or d["url"] }}</div>
-          <div class="small">{{ d["url"] }}</div>
-          <div class="small">Status: {{ d["status"] }} | Speed: {{ d["speed"] or "-" }} | ETA: {{ d["eta"] or "-" }}</div>
-          <div class="progress">
-            <div class="bar" style="width: {{ d['percent'] or 0 }}%;"></div>
-          </div>
-          <div class="small">
-            {{ "%.1f"|format(d["percent"] or 0) }}%
-            {% if d["complete_path"] %} | Saved to: {{ d["complete_path"] }}{% endif %}
-            {% if d["error"] %} | Error: {{ d["error"] }}{% endif %}
+          <div class="job-row">
+            <label class="job-select-wrap" aria-label="Select download {{ d['id'] }}">
+              <input class="job-select" type="checkbox" data-download-id="{{ d['id'] }}">
+            </label>
+            <div>
+              <div><strong>ID {{ d["id"] }}</strong> — {{ d["filename"] or d["url"] }}</div>
+              <div class="small">{{ d["url"] }}</div>
+              <div class="small">Status: {{ d["status"] }} | Speed: {{ d["speed"] or "-" }} | ETA: {{ d["eta"] or "-" }}</div>
+              <div class="progress">
+                <div class="bar" style="width: {{ d['percent'] or 0 }}%;"></div>
+              </div>
+              <div class="small">
+                {{ "%.1f"|format(d["percent"] or 0) }}%
+                {% if d["complete_path"] %} | Saved to: {{ d["complete_path"] }}{% endif %}
+                {% if d["error"] %} | Error: {{ d["error"] }}{% endif %}
+              </div>
+            </div>
           </div>
 
           <div class="actions" style="margin-top:10px;">
@@ -146,49 +224,85 @@
               <button class="danger" type="submit">Cancel</button>
             </form>
             {% endif %}
-            <form method="post" action="/delete/{{ d['id'] }}">
-              <button type="submit">Remove History</button>
-            </form>
           </div>
         </div>
       {% else %}
         <div class="small">No downloads yet.</div>
       {% endfor %}
     </div>
+    <script id="initial-downloads-data" type="application/json">{{ downloads|tojson }}</script>
   </div>
 </div>
 
 <script>
+  const selectedDownloadIds = new Set();
+  let currentDownloads = [];
+
   function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text || '';
     return div.innerHTML;
   }
 
+  function syncBulkActions() {
+    const selectAll = document.getElementById('select-all-downloads');
+    const countLabel = document.getElementById('selection-count');
+    const selectedIdsInput = document.getElementById('selected-download-ids');
+    const removeButton = document.getElementById('remove-selected-button');
+    const visibleIds = currentDownloads.map(d => String(d.id));
+    const selectedVisibleCount = visibleIds.filter(id => selectedDownloadIds.has(id)).length;
+
+    selectedIdsInput.value = Array.from(selectedDownloadIds).join(',');
+    countLabel.textContent = `${selectedVisibleCount} selected`;
+    removeButton.disabled = selectedVisibleCount === 0;
+    selectAll.checked = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
+    selectAll.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < visibleIds.length;
+  }
+
+  function pruneSelection(downloads) {
+    const visibleIds = new Set(downloads.map(d => String(d.id)));
+    for (const id of Array.from(selectedDownloadIds)) {
+      if (!visibleIds.has(id)) {
+        selectedDownloadIds.delete(id);
+      }
+    }
+  }
+
   function renderDownloads(downloads) {
     const container = document.getElementById('downloads-list');
+    currentDownloads = downloads;
+    pruneSelection(downloads);
 
     if (!downloads.length) {
       container.innerHTML = '<div class="small">No downloads yet.</div>';
+      syncBulkActions();
       return;
     }
 
     container.innerHTML = downloads.map(d => {
       const percent = Number(d.percent || 0).toFixed(1);
       const canCancel = ['queued', 'downloading'].includes(d.status);
+      const isSelected = selectedDownloadIds.has(String(d.id));
 
       return `
         <div class="job">
-          <div><strong>ID ${d.id}</strong> — ${escapeHtml(d.filename || d.url)}</div>
-          <div class="small">${escapeHtml(d.url || '')}</div>
-          <div class="small">Status: ${escapeHtml(d.status || '-')} | Speed: ${escapeHtml(d.speed || '-')} | ETA: ${escapeHtml(d.eta || '-')}</div>
-          <div class="progress">
-            <div class="bar" style="width: ${percent}%;"></div>
-          </div>
-          <div class="small">
-            ${percent}%
-            ${d.complete_path ? ` | Saved to: ${escapeHtml(d.complete_path)}` : ''}
-            ${d.error ? ` | Error: ${escapeHtml(d.error)}` : ''}
+          <div class="job-row">
+            <label class="job-select-wrap" aria-label="Select download ${d.id}">
+              <input class="job-select" type="checkbox" data-download-id="${d.id}" ${isSelected ? 'checked' : ''}>
+            </label>
+            <div>
+              <div><strong>ID ${d.id}</strong> — ${escapeHtml(d.filename || d.url)}</div>
+              <div class="small">${escapeHtml(d.url || '')}</div>
+              <div class="small">Status: ${escapeHtml(d.status || '-')} | Speed: ${escapeHtml(d.speed || '-')} | ETA: ${escapeHtml(d.eta || '-')}</div>
+              <div class="progress">
+                <div class="bar" style="width: ${percent}%;"></div>
+              </div>
+              <div class="small">
+                ${percent}%
+                ${d.complete_path ? ` | Saved to: ${escapeHtml(d.complete_path)}` : ''}
+                ${d.error ? ` | Error: ${escapeHtml(d.error)}` : ''}
+              </div>
+            </div>
           </div>
           <div class="actions" style="margin-top:10px;">
             ${canCancel ? `
@@ -196,13 +310,24 @@
                 <button class="danger" type="submit">Cancel</button>
               </form>
             ` : ''}
-            <form method="post" action="/delete/${d.id}">
-              <button type="submit">Remove History</button>
-            </form>
           </div>
         </div>
       `;
     }).join('');
+
+    container.querySelectorAll('.job-select').forEach(checkbox => {
+      checkbox.addEventListener('change', () => {
+        const id = checkbox.dataset.downloadId;
+        if (checkbox.checked) {
+          selectedDownloadIds.add(id);
+        } else {
+          selectedDownloadIds.delete(id);
+        }
+        syncBulkActions();
+      });
+    });
+
+    syncBulkActions();
   }
 
   async function refreshDownloads() {
@@ -216,6 +341,23 @@
     }
   }
 
+  document.getElementById('select-all-downloads').addEventListener('change', event => {
+    if (event.target.checked) {
+      currentDownloads.forEach(download => selectedDownloadIds.add(String(download.id)));
+    } else {
+      currentDownloads.forEach(download => selectedDownloadIds.delete(String(download.id)));
+    }
+    renderDownloads(currentDownloads);
+  });
+
+  document.getElementById('bulk-history-form').addEventListener('submit', event => {
+    if (!selectedDownloadIds.size) {
+      event.preventDefault();
+    }
+  });
+
+  const initialDownloads = JSON.parse(document.getElementById('initial-downloads-data').textContent);
+  renderDownloads(initialDownloads);
   setInterval(refreshDownloads, 3000);
 </script>
 </body>
