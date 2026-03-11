@@ -1,0 +1,18 @@
+services:
+  custom-downloader:
+    image: ghcr.io/YOUR_GITHUB_USERNAME/custom-downloader:latest
+    container_name: custom-downloader
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8091}:${APP_PORT:-8091}"
+    environment:
+      TZ: America/New_York
+      APP_PORT: ${APP_PORT:-8091}
+      DATA_DIR: /data
+      INCOMPLETE_DIR: /downloads/incomplete
+      COMPLETE_DIR: /downloads/complete
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads
+    security_opt:
+      - no-new-privileges:true

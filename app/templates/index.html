@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Custom Downloader</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 0;
+      background: #111827;
+      color: #f3f4f6;
+    }
+    .wrap {
+      max-width: 1000px;
+      margin: 0 auto;
+      padding: 16px;
+    }
+    .card {
+      background: #1f2937;
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    input, textarea, button {
+      width: 100%;
+      box-sizing: border-box;
+      border-radius: 10px;
+      border: 1px solid #374151;
+      background: #111827;
+      color: #f3f4f6;
+      padding: 12px;
+      margin-top: 8px;
+    }
+    button {
+      background: #2563eb;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+    }
+    button.danger {
+      background: #b91c1c;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .small {
+      color: #9ca3af;
+      font-size: 0.92rem;
+    }
+    .job {
+      border-top: 1px solid #374151;
+      padding: 14px 0;
+    }
+    .progress {
+      height: 12px;
+      background: #374151;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 8px 0;
+    }
+    .bar {
+      height: 100%;
+      background: #22c55e;
+      width: 0%;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .actions form {
+      margin: 0;
+    }
+    .actions button {
+      width: auto;
+      padding: 10px 14px;
+    }
+    @media (max-width: 700px) {
+      .row {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h2>Custom Downloader</h2>
+    <form method="post" action="/add">
+      <label>Download URL</label>
+      <input name="url" placeholder="https://example.com/file.pdf" required>
+
+      <div class="row">
+        <div>
+          <label>Optional filename override (name only, no extension needed)</label>
+          <input name="filename" placeholder="book">
+        </div>
+        <div>
+          <label>User-Agent</label>
+          <input name="user_agent" placeholder="Optional">
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Referer</label>
+          <input name="referer" placeholder="Optional">
+        </div>
+        <div>
+          <label>Cookie</label>
+          <input name="cookies" placeholder="Optional">
+        </div>
+      </div>
+
+      <label>Extra headers (one per line)</label>
+      <textarea name="extra_headers" rows="5" placeholder="Authorization: Bearer token"></textarea>
+
+      <button type="submit">Start Download</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>Downloads</h2>
+    <div class="small">Downloads update automatically without refreshing the form.</div>
+    <div id="downloads-list">
+      {% for d in downloads %}
+        <div class="job">
+          <div><strong>ID {{ d["id"] }}</strong> — {{ d["filename"] or d["url"] }}</div>
+          <div class="small">{{ d["url"] }}</div>
+          <div class="small">Status: {{ d["status"] }} | Speed: {{ d["speed"] or "-" }} | ETA: {{ d["eta"] or "-" }}</div>
+          <div class="progress">
+            <div class="bar" style="width: {{ d['percent'] or 0 }}%;"></div>
+          </div>
+          <div class="small">
+            {{ "%.1f"|format(d["percent"] or 0) }}%
+            {% if d["complete_path"] %} | Saved to: {{ d["complete_path"] }}{% endif %}
+            {% if d["error"] %} | Error: {{ d["error"] }}{% endif %}
+          </div>
+
+          <div class="actions" style="margin-top:10px;">
+            {% if d["status"] in ["queued", "downloading"] %}
+            <form method="post" action="/cancel/{{ d['id'] }}">
+              <button class="danger" type="submit">Cancel</button>
+            </form>
+            {% endif %}
+            <form method="post" action="/delete/{{ d['id'] }}">
+              <button type="submit">Remove History</button>
+            </form>
+          </div>
+        </div>
+      {% else %}
+        <div class="small">No downloads yet.</div>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+
+<script>
+  function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text || '';
+    return div.innerHTML;
+  }
+
+  function renderDownloads(downloads) {
+    const container = document.getElementById('downloads-list');
+
+    if (!downloads.length) {
+      container.innerHTML = '<div class="small">No downloads yet.</div>';
+      return;
+    }
+
+    container.innerHTML = downloads.map(d => {
+      const percent = Number(d.percent || 0).toFixed(1);
+      const canCancel = ['queued', 'downloading'].includes(d.status);
+
+      return `
+        <div class="job">
+          <div><strong>ID ${d.id}</strong> — ${escapeHtml(d.filename || d.url)}</div>
+          <div class="small">${escapeHtml(d.url || '')}</div>
+          <div class="small">Status: ${escapeHtml(d.status || '-')} | Speed: ${escapeHtml(d.speed || '-')} | ETA: ${escapeHtml(d.eta || '-')}</div>
+          <div class="progress">
+            <div class="bar" style="width: ${percent}%;"></div>
+          </div>
+          <div class="small">
+            ${percent}%
+            ${d.complete_path ? ` | Saved to: ${escapeHtml(d.complete_path)}` : ''}
+            ${d.error ? ` | Error: ${escapeHtml(d.error)}` : ''}
+          </div>
+          <div class="actions" style="margin-top:10px;">
+            ${canCancel ? `
+              <form method="post" action="/cancel/${d.id}">
+                <button class="danger" type="submit">Cancel</button>
+              </form>
+            ` : ''}
+            <form method="post" action="/delete/${d.id}">
+              <button type="submit">Remove History</button>
+            </form>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function refreshDownloads() {
+    try {
+      const res = await fetch('/api/downloads', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      renderDownloads(data);
+    } catch (e) {
+      console.error('Failed to refresh downloads', e);
+    }
+  }
+
+  setInterval(refreshDownloads, 3000);
+</script>
+</body>
+</html>
